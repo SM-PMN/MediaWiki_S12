@@ -1,0 +1,85 @@
+# =============================================================================
+# Patroni: итоговый файл на узле — {{ patroni_config_file }} (шаблон роли postgresql_patroni).
+# Имена, порты, пути, пароли — из group_vars; private_ip и groups — из inventory.
+# Справка по ключам: https://patroni.readthedocs.io/en/latest/SETTINGS.html
+# =============================================================================
+
+# Имя кластера в DCS, префикс ключей в etcd и имя этого члена кластера.
+scope: {{ patroni_scope }}
+namespace: {{ patroni_namespace }}
+name: {{ inventory_hostname }}
+
+# REST API Patroni: health-check (например HAProxy /primary), смена роли, статус.
+restapi:
+  listen: "{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ patroni_restapi_port }}"
+  connect_address: "{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ patroni_restapi_port }}"
+
+# Подключение к etcd: все хосты из групп postgre и infra (клиентский порт etcd).
+etcd:
+  hosts: "{% for host in groups['postgre'] + groups['infra'] %}{{ hostvars[host].private_ip | default(host) }}:{{ etcd_client_port }}{% if not loop.last %},{% endif %}{% endfor %}"
+
+# Первичное создание кластера: что записать в DCS, initdb, pg_hba и роли при bootstrap.
+bootstrap:
+  # Параметры, уходящие в DCS при инициализации: TTL, ожидания, лаг для failover, репликация.
+  dcs:
+    ttl: {{ patroni_ttl }}
+    loop_wait: {{ patroni_loop_wait }}
+    retry_timeout: {{ patroni_retry_timeout }}
+    maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover }}
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+  # Параметры initdb при первом создании каталога данных.
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+  # Стартовые правила pg_hba (тот же список patroni_pg_hba_rules дополняется в tasks через blockinfile).
+  pg_hba:
+{% for rule in patroni_pg_hba_rules %}
+    - {{ rule }}
+{% endfor %}
+  # Суперпользователь и учётка репликации, создаваемые при bootstrap.
+  users:
+    {{ pg_superuser_name }}:
+      password: "{{ pg_superuser_password }}"
+      options:
+        - createrole
+        - createdb
+    {{ pg_replication_user }}:
+      password: "{{ pg_replication_password }}"
+      options:
+        - replication
+
+# Рабочая конфигурация PostgreSQL под управлением Patroni: сеть, каталоги, пароли для подключений Patroni.
+postgresql:
+  listen: "{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ patroni_postgresql_port }}"
+  connect_address: "{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ patroni_postgresql_port }}"
+  data_dir: "{{ pg_data_dir }}"
+  bin_dir: "/usr/lib/postgresql/{{ pg_version }}/bin"
+  config_dir: "{{ pg_config_dir }}"
+  authentication:
+    superuser:
+      username: "{{ pg_superuser_name }}"
+      password: "{{ pg_superuser_password }}"
+    replication:
+      username: "{{ pg_replication_user }}"
+      password: "{{ pg_replication_password }}"
+  parameters:
+    unix_socket_directories: "/var/run/postgresql"
+  pgpass: /var/lib/postgresql/.pgpass
+
+# Аппаратный/системный watchdog Patroni (на стенде не используется).
+watchdog:
+  mode: off
+
+# Теги узла: запрет failover / балансировки / использования как источника clone и т.д.
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

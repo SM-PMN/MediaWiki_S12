@@ -1,0 +1,19 @@
+- name: Restart zabbix-server
+  ansible.builtin.systemd:
+    name: zabbix-server
+    state: restarted
+
+- name: Restart php8.1-fpm
+  ansible.builtin.systemd:
+    name: php8.1-fpm
+    state: restarted
+
+- name: Reload nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: reloaded
+
+- name: Restart postgresql # перезапускаем PostgreSQL после изменения конфигурации
+  ansible.builtin.systemd:
+    name: postgresql # systemd unit конкретного кластера PostgreSQL
+    state: restarted # перезапускаем сервис PostgreSQL

@@ -1,0 +1,188 @@
+# Установка пакетов Zabbix Server, веб-интерфейса (PHP) и nginx.
+
+#----------------------------------------------------------------------------------------------------------------------
+# УСТАНОВКА ПАКЕТОВ
+# Скачиваем пакет-репозитория Zabbix
+- name: 'Скачивание пакета-репозитория Zabbix'
+  ansible.builtin.get_url:
+    url: "{{ zabbix_release_deb_url }}"
+    dest: /tmp/zabbix-release.deb
+    mode: "0644"
+
+# Установка пакета-репозитория Zabbix
+- name: 'Установка пакета-репозитория Zabbix'
+  ansible.builtin.apt:
+    deb: /tmp/zabbix-release.deb
+    state: present
+
+# Установка пакетов
+- name: 'Установка Zabbix, Nginx, PostgreSQL и необходимых пакетов'
+  ansible.builtin.apt:
+    name: "{{ zabbix_server_packages }}"
+    update_cache: true
+    state: present
+
+#----------------------------------------------------------------------------------------------------------------------
+# СОЗДАНИЕ ПОЛЬЗОВАТЕЛЯ И БАЗЫ ДАННЫХ ZABBIX
+- name: 'Создание пользователя БД Zabbix'
+  community.postgresql.postgresql_user:
+    name: "{{ zabbix_db_user }}"
+    password: "{{ zabbix_db_password }}"
+    role_attr_flags: LOGIN
+  become: true
+  become_user: postgres
+  no_log: true
+
+# Как в официальной документации:
+- name: 'Создание базы данных Zabbix'
+  community.postgresql.postgresql_db:
+    name: "{{ zabbix_db_name }}"
+    owner: "{{ zabbix_db_user }}"
+    encoding: UTF8
+    template: template0 # создание базы данных из пустого шаблона template0, вместо template1
+  become: true
+  become_user: postgres
+
+#----------------------------------------------------------------------------------------------------------------------
+# ПРОВЕРКА И ИМПОРТ СХЕМЫ ZABBIX В POSTGRESQL
+- name: 'Проверка наличия таблицы hosts (схема Zabbix)'
+  community.postgresql.postgresql_query:
+    login_user: postgres
+    db: "{{ zabbix_db_name }}"
+    # проверяем наличие таблицы hosts в схеме public базы данных Zabbix. Получаем количество строк в таблице.
+    query: SELECT COUNT(*)::bigint AS cnt FROM pg_tables WHERE schemaname = 'public' AND tablename = 'hosts';
+  become: true
+  become_user: postgres
+  register: zabbix_schema_check # записываем результат в переменную zabbix_schema_check в виде строки {"cnt": 0} или {"cnt": 1} 
+
+- name: 'Оценка необходимости импорта схемы'
+  ansible.builtin.set_fact: # записываем результат в переменную zabbix_schema_missing в виде True или False
+    # взять первый элемент из списка zabbix_schema_check.query_result, если список пустой, то вернуть 0, затем преобразовать в целое число и сравнить с 0.
+    zabbix_schema_missing: "{{ (zabbix_schema_check.query_result | default([{}]) | first).cnt | default(0) | int == 0 }}"
+
+# Проверяем наличие файла схемы Zabbix для PostgreSQL
+- name: 'Проверка наличия файла схемы Zabbix для PostgreSQL'
+  ansible.builtin.stat:
+    path: /usr/share/zabbix-sql-scripts/postgresql/server.sql.gz
+  register: zabbix_sql_path
+
+# Присваиваем переменной zabbix_server_sql_gz путь к файлу схемы Zabbix для PostgreSQL, если файл существует.
+- name: 'Выбор файла схемы Zabbix'
+  ansible.builtin.set_fact:
+    zabbix_server_sql_gz: "/usr/share/zabbix-sql-scripts/postgresql/server.sql.gz"
+  when:
+    - zabbix_sql_path.stat.exists
+
+# Если схемы нет, то импортируем начальную схему Zabbix в PostgreSQL
+- name: 'Импорт начальной схемы Zabbix в PostgreSQL'
+  ansible.builtin.shell: |
+    set -euo pipefail
+    zcat "{{ zabbix_server_sql_gz }}" | psql -v ON_ERROR_STOP=1 -d "{{ zabbix_db_name }}"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: zabbix
+  when: # выполняем задачу только если выполняются оба условия
+    - zabbix_schema_missing | bool # если схема не существует, то импортируем
+    - zabbix_sql_path.stat.exists # если файл схемы существует, то импортируем
+
+#----------------------------------------------------------------------------------------------------------------------
+- name: 'Настройка подключения zabbix_server к БД PostgreSQL'
+  ansible.builtin.lineinfile:
+    path: /etc/zabbix/zabbix_server.conf
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    backrefs: false
+  loop:
+    - { regexp: '^#?DBHost=', line: 'DBHost={{ zabbix_db_host }}' }
+    - { regexp: '^#?DBPort=', line: 'DBPort={{ zabbix_db_port }}' }
+    - { regexp: '^#?DBName=', line: 'DBName={{ zabbix_db_name }}' }
+    - { regexp: '^#?DBUser=', line: 'DBUser={{ zabbix_db_user }}' }
+    - { regexp: '^#?DBPassword=', line: 'DBPassword={{ zabbix_db_password }}' }
+  notify: Restart zabbix-server
+  no_log: true
+
+# Т.к. в файле содержится пароль, то лишний раз проверяем права и приводим к нужному виду.
+- name: 'Права на файл zabbix_server.conf для пользователя zabbix'
+  ansible.builtin.file:
+    path: /etc/zabbix/zabbix_server.conf
+    owner: root
+    group: zabbix
+    mode: "0640"
+
+# Задаём правило pg_hba для пользователя Zabbix, чтобы он мог подключаться к БД PostgreSQL.
+- name: 'Правило pg_hba для пользователя Zabbix'
+  ansible.builtin.blockinfile:
+    path: "{{ pg_config_dir }}/pg_hba.conf"
+    marker: "# {mark} ANSIBLE MANAGED BLOCK ZABBIX DB"
+    block: |
+      host    {{ zabbix_db_name }}    {{ zabbix_db_user }}    127.0.0.1/32    md5
+      host    {{ zabbix_db_name }}    {{ zabbix_db_user }}    ::1/128         md5
+  notify: Restart postgresql
+
+# Конфигурация БД для PHP-фронтенда (без ручного мастера в браузере).
+- name: 'Конфигурация веб-интерфейса (zabbix.conf.php)'
+  ansible.builtin.template:
+    src: zabbix.conf.php.j2
+    dest: /etc/zabbix/web/zabbix.conf.php
+    owner: root
+    group: www-data
+    mode: "0640"
+  no_log: true
+
+# Настройка корректного отображения времени в Zabbix
+- name: 'Установка часового пояса PHP для Zabbix'
+  ansible.builtin.lineinfile:
+    path: /etc/zabbix/php-fpm.conf
+    regexp: '^php_value\[date\.timezone\]'
+    line: 'php_value[date.timezone] = {{ zabbix_php_timezone }}'
+    create: false
+  notify: Restart php8.1-fpm
+  failed_when: false
+
+- name: 'Прослушивание порта 8080 для Zabbix'
+  ansible.builtin.blockinfile:
+    path: /etc/zabbix/nginx.conf
+    marker: "# {mark} ANSIBLE ZABBIX NGINX LISTEN"
+    insertafter: '^server \{'
+    block: |
+        listen 8080;
+        listen [::]:8080;
+        server_name _;
+  notify: Reload nginx
+
+# Настройка корректного отображения index.php для Zabbix
+- name: Корень отдаёт index.php для Zabbix
+  ansible.builtin.replace:
+    path: /etc/zabbix/nginx.conf
+    regexp: 'try_files\s+\$uri \$uri/ =404;'
+    replace: 'try_files $uri $uri/ /index.php?$is_args$args;'
+  notify: Reload nginx
+
+# Т.к. конфиг лежит не в nginx, то подключаем его к активным сайтам nginx через симлинк.
+- name: Включение виртуального хоста Zabbix (симлинк на /etc/zabbix/nginx.conf)
+  ansible.builtin.file:
+    src: /etc/zabbix/nginx.conf
+    dest: /etc/nginx/sites-enabled/zabbix.conf
+    state: link
+    force: true
+  notify: Reload nginx
+
+# Пакет zabbix-nginx-conf часто кладёт /etc/nginx/conf.d/zabbix.conf с include того же /etc/zabbix/nginx.conf.
+# Симлинк в sites-enabled загружает его второй раз → два server с default_server на :8080 → nginx -t падает, либо игнорируется.
+- name: Убрать дублирующее подключение Zabbix из conf.d (остаётся только sites-enabled)
+  ansible.builtin.file:
+    path: /etc/nginx/conf.d/zabbix.conf
+    state: absent
+  notify: Reload nginx
+
+- name: Включение и запуск Nginx и PHP-FPM (веб-инсталлятор Zabbix)
+  ansible.builtin.systemd:
+    name: "{{ item }}" # перебираем список из loop
+    state: started
+    enabled: true
+  loop:
+    - php8.1-fpm
+    - nginx
+    - zabbix-server
+    - postgresql

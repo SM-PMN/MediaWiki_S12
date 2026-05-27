@@ -1,0 +1,134 @@
+# Установка nginx вынесена в отдельный файл, чтобы его можно было использовать в других ролях
+# Установка пакетов для backend
+- name: Установка nginx
+  ansible.builtin.apt:
+    name: "{{ nginx_backend_packages }}" # устанавливаем пакеты из defaults/main.yml
+    update_cache: true # обновляем список пакетов перед установкой
+    state: present # состояние ресурса "установлен"
+
+#----------------------------------------------------------------------------------------------------------------------
+# Подготовка web-каталога для MediaWiki и распаковка
+- name: Создание каталога /var/www/html
+  ansible.builtin.file:
+    path: /var/www/html
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0755"
+
+# Распаковка MediaWiki и установка режима доступа
+- name: Распаковка MediaWiki
+  ansible.builtin.unarchive:
+    src: mediawiki-1.42.1.tar.gz
+    dest: /var/www/html
+    owner: www-data
+    group: www-data
+    extra_opts:
+      - --strip-components=1
+    creates: /var/www/html/index.php
+
+- name: Копирование LocalSettings.php для MediaWiki
+  ansible.builtin.template:
+    src: LocalSettings.php.j2
+    dest: /var/www/html/LocalSettings.php
+    owner: www-data
+    group: www-data
+    mode: "0600"
+
+# Включение php-fpm.
+- name: Запуск и включение php-fpm
+  ansible.builtin.service:
+    name: php8.1-fpm
+    state: started
+    enabled: true
+
+#----------------------------------------------------------------------------------------------------------------------
+# Подготовка backend для файлового backup с mgmt по SSH/rsync.
+# Ключ заранее создаётся на mgmt в роли wiki_backup; backend принимает его для rsync-доступа.
+- name: Каталог .ssh для backup-доступа с mgmt
+  ansible.builtin.file:
+    path: /home/ubuntu/.ssh
+    state: directory
+    owner: ubuntu
+    group: ubuntu
+    mode: "0700"
+  when:
+    - "'mgmt' in hostvars"
+    - "'wiki_backup_ssh_pubkey' in hostvars['mgmt']"
+
+- name: Авторизованный ключ с mgmt для wiki backup
+  ansible.builtin.lineinfile:
+    path: /home/ubuntu/.ssh/authorized_keys
+    line: "{{ hostvars['mgmt']['wiki_backup_ssh_pubkey'] }}"
+    create: true
+    owner: ubuntu
+    group: ubuntu
+    mode: "0600"
+  when:
+    - "'mgmt' in hostvars"
+    - "'wiki_backup_ssh_pubkey' in hostvars['mgmt']"
+
+- name: Sudo без пароля только для rsync при backup с mgmt
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/wiki-backup-rsync
+    content: |
+      ubuntu ALL=(root) NOPASSWD: /usr/bin/rsync
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "visudo -cf %s"
+  when:
+    - "'mgmt' in hostvars"
+    - "'wiki_backup_ssh_pubkey' in hostvars['mgmt']"
+
+#----------------------------------------------------------------------------------------------------------------------
+# После HAProxy в playbook: ждём TCP к БД и согласуем схему (дамп + версия кода)
+- name: Ожидание доступности PostgreSQL через HAProxy (db-cluster)
+  ansible.builtin.wait_for:
+    host: "{{ pg_application_host_alias }}"
+    port: "{{ pg_application_port | int }}"
+    delay: 5
+    timeout: 300
+
+- name: Прогон maintenance/update.php для согласования схемы БД с кодом MediaWiki
+  ansible.builtin.command:
+    cmd: php maintenance/update.php --quick
+    chdir: /var/www/html
+  become: true
+  become_user: www-data
+  run_once: true # одна точка к общей БД
+  register: mediawiki_maintenance_update
+  changed_when: false
+  failed_when: mediawiki_maintenance_update.rc != 0
+
+#----------------------------------------------------------------------------------------------------------------------
+# Настройка конфигурации nginx для MediaWiki
+# Удаление стандартной конфигурации nginx
+- name: Удаление стандартной конфигурации nginx
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+
+# Копирование и включение конфигурации nginx для MediaWiki
+- name: Копирование конфигурации nginx для MediaWiki
+  ansible.builtin.template:
+    src: mediawiki.conf.j2
+    dest: /etc/nginx/sites-available/mediawiki.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Включение конфигурации nginx для MediaWiki
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/mediawiki.conf
+    dest: /etc/nginx/sites-enabled/mediawiki.conf
+    state: link
+  notify: Reload nginx
+
+# Запуск сервиса nginx
+- name: Установка nginx в автозапуск и запуск сервиса
+  ansible.builtin.service:
+    name: nginx # имя сервиса
+    state: started # запускаем сервис
+    enabled: true # включаем автозапуск
+
+

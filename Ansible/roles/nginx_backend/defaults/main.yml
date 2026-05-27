@@ -1,0 +1,24 @@
+# Список пакетов для установки на ВМ
+nginx_backend_packages:
+  - nginx # web-сервер
+  - rsync # нужен для удалённого backup файлов MediaWiki с mgmt
+  - php # обработка PHP для nginx (FPM)
+  - php-fpm # обработка PHP для nginx. Не был указан в задании
+  - php-pgsql # поддержка PostgreSQL. Тоже не было указано в задании
+  - php-gd # библиотека GD для генерации миниатюр изображений в MediaWiki
+  - php-intl # интернационализация
+  - php-mbstring # многобайтовые строки
+  - php-xml # работа с XML
+  - php-apcu # кэширование в памяти
+  - php-curl # HTTP-запросы
+  - imagemagick # обработка изображений, альтернативный backend для миниатюр
+
+# Вынес параметры для настройки MediaWiki
+mediawiki_site_name: "MediaWiki_D12" # как после ручной установки
+mediawiki_meta_namespace: "Проект" # системное пространство имен MediaWiki
+mediawiki_server: "http://{{ hostvars['nginx-proxy'].ansible_host }}" # внешний адрес сайта через proxy
+mediawiki_enable_uploads: false # как в LocalSettings после установки
+mediawiki_use_imagemagick: true # используем ImageMagick для обработки изображений
+mediawiki_pingback: false # как в LocalSettings после установки
+mediawiki_secret_key: "16ec07ef3f68b3de75413f9b14d3b4ef8cb19a555b00d315459caa25bbf8becc" # из установленной вики
+mediawiki_upgrade_key: "fd404d03ede5e26b" # из установленной вики

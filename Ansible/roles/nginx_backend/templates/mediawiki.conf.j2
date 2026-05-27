@@ -1,0 +1,31 @@
+server {
+    listen 80;
+    server_name _;
+
+    root /var/www/html;
+    index index.php index.html index.htm;
+
+    location / {
+        try_files $uri $uri/ /index.php?$args;
+    }
+
+    location /images/ {
+        try_files $uri =404;
+    }
+
+    location ~* ^/images/.*\.(php|php[0-9]*|phtml|phar|cgi|pl|py|sh)$ {
+        deny all;
+        return 403;
+    }
+
+    location ~ \.php$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/run/php/php8.1-fpm.sock;
+    }
+
+    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg)$ {
+        try_files $uri =404;
+        expires 7d;
+        access_log off;
+    }
+}

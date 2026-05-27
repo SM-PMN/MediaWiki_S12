@@ -1,0 +1,10 @@
+# Обработчики для перезапуска nginx после изменения конфигурации
+- name: Restart nginx # перезапускаем nginx после изменения конфигурации
+  ansible.builtin.service:
+    name: nginx # имя сервиса
+    state: restarted # перезапускаем сервис
+
+- name: Reload nginx # перечитываем конфигурацию nginx без полной перезагрузки сервиса
+  ansible.builtin.service:
+    name: nginx # имя сервиса
+    state: reloaded # перечитываем конфигурацию сервиса

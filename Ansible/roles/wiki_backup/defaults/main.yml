@@ -1,0 +1,16 @@
+# Каталог на ВМ mgmt — единое хранилище бэкапов
+wiki_backup_base_dir: /srv/backups/wiki
+wiki_backup_fs_dir: "{{ wiki_backup_base_dir }}/fs"
+wiki_backup_db_dir: "{{ wiki_backup_base_dir }}/db"
+
+# Срок хранения (дней); файлы старше удаляются задачей prune
+wiki_backup_retention_days: 14
+wiki_backup_ssh_private_key: /root/.ssh/wiki-backup-ed25519
+wiki_backup_mediawiki_path: /var/www/html
+
+# Подключение к БД (как у приложения — через HAProxy на mgmt)
+wiki_backup_pg_host: "{{ pg_application_host_alias }}"
+wiki_backup_pg_port: "{{ pg_application_port }}"
+wiki_backup_pg_user: "{{ pg_wiki_user }}"
+wiki_backup_pg_db: "{{ pg_wiki_db }}"
+wiki_backup_pg_password: "{{ pg_wiki_password }}"

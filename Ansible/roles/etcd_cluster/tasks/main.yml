@@ -1,0 +1,28 @@
+- name: "[ETCD] Установка ETCD-сервера"
+  ansible.builtin.apt:
+    name: "{{ etcd_packages }}"
+    update_cache: true
+    state: present
+
+- name: "[ETCD] Создание каталога данных ETCD"
+  ansible.builtin.file:
+    path: "{{ etcd_data_dir }}"
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0700"
+
+- name: "[ETCD] Конфигурация ETCD в /etc/default/etcd"
+  ansible.builtin.template:
+    src: etcd.j2
+    dest: /etc/default/etcd
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart etcd
+
+- name: "[ETCD] Включение ETCD в автозапуск и запуск сервиса"
+  ansible.builtin.systemd:
+    name: "{{ etcd_service_name }}"
+    state: started
+    enabled: true

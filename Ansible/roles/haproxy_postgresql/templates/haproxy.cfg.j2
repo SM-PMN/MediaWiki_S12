@@ -1,0 +1,48 @@
+# Секция global — настройки самого процесса HAProxy (один раз в начале файла).
+global
+    # Куда писать логи: в общий журнал ОС через /dev/log, а не в отдельный файл на диске.
+    # Две строки — два «канала» в syslog (local0 и local1); по ним можно развести сообщения правилами rsyslog.
+    log /dev/log local0
+    log /dev/log local1 notice
+    # Специальный файл-сокет: по нему админ или скрипты спрашивают статистику («кто живой») без веб-морды.
+    stats socket /run/haproxy/admin.sock mode 660 level admin
+    # Если к сокету долго не обращались — соединение закрыть, чтобы не копились висящие клиенты.
+    stats timeout 30s
+    # После старта от root HAProxy сбрасывает права на пользователя haproxy — так безопаснее, если взломают процесс.
+    user haproxy
+    group haproxy
+    # Не держать терминал занятым: процесс уходит в фон, как обычный сервис в Linux.
+    daemon
+
+# Секция defaults — общие правила для всех ниже frontend/backend, чтобы не повторять одно и то же.
+defaults
+    # Писать логи так же, как указано в global (те же /dev/log и facility).
+    log global
+    # Не HTTP-запросы, а сырые TCP-соединения — так работает клиент PostgreSQL.
+    mode tcp
+    # Не засорять лог пустыми подключениями (когда клиент открыл сокет и ничего не отправил).
+    option dontlognull
+    # Сколько ждать установки TCP-связи с сервером; дальше — считать попытку неудачной.
+    timeout connect 5s
+    # Как долго держать сессию без активности со стороны клиента и со стороны сервера БД.
+    timeout client 1m
+    timeout server 1m
+
+# Frontend — «входная дверь»: на каком IP и порту слушать клиентов (MediaWiki идёт на db-cluster:этот_порт).
+frontend postgresql_frontend
+    bind {{ haproxy_pg_bind_ip }}:{{ haproxy_pg_bind_port }}
+    # Все принятые соединения отдать в описанный ниже пул серверов PostgreSQL.
+    default_backend postgresql_primary_backend
+
+# Backend — реальные машины с PostgreSQL; health-check через Patroni API держит UP только лидера.
+backend postgresql_primary_backend
+    # Новые клиенты идут на первый сервер в списке, который прошёл проверку; standby остаётся запасным.
+    balance first
+    option httpchk GET /primary
+    http-check expect status 200
+    # Каждые 2с проверка; 2 провала подряд — сервер «мёртв».
+    default-server inter 2s fall 2 rise 1 on-marked-down shutdown-sessions
+{% for host in groups['postgre'] %}
+    # Один ряд на узел: короткое имя для отчётов HAProxy, адрес — внутренний IP ВМ, порт — PostgreSQL на ней.
+    server {{ host }} {{ hostvars[host].private_ip }}:{{ haproxy_pg_backend_port }} check port {{ haproxy_pg_check_port }}
+{% endfor %}

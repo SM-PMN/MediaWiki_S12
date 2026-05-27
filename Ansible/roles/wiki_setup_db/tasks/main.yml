@@ -1,0 +1,98 @@
+#----------------------------------------------------------------------------------------------------------------------
+# НАСТРОЙКА ПРИКЛАДНОЙ БД MediaWiki
+#----------------------------------------------------------------------------------------------------------------------
+# ПРОВЕРКА. ЯВЛЯЕТСЯ ЛИ УЗЕЛ ТЕКУЩИМ PRIMARY Patroni
+- name: "[MediaWiki] Проверка, является ли узел текущим primary Patroni"
+  ansible.builtin.shell: >
+    psql -tAc "select not pg_is_in_recovery();"
+  become: true
+  become_user: postgres
+  register: mediawiki_is_primary
+  changed_when: false
+  failed_when: false
+#----------------------------------------------------------------------------------------------------------------------
+# ЕСЛИ УЗЕЛ ЯВЛЯЕТСЯ PRIMARY Patroni, ТО ВЫПОЛНЯЮТСЯ ВСЕ ОСТАЛЬНЫЕ ДЕЙСТВИЯ
+# о чем свидетельствует переменная mediawiki_is_primary, которая равна 't' (true)
+#----------------------------------------------------------------------------------------------------------------------
+# ПРОВЕРКИ НАЛИЧИЯ И СОЗДАНИЯ ПОЛЬЗОВАТЕЛЯ И БАЗЫ ДАННЫХ MediaWiki
+# По быстроляну заводим пользователя для MediaWiki.
+# Ессно, на каждом шаге проверяем, что это primary Patroni.
+- name: "[MediaWiki] Создание пользователя БД MediaWiki"
+  community.postgresql.postgresql_user:
+    name: "{{ pg_wiki_user }}"
+    password: "{{ pg_wiki_password }}"
+    role_attr_flags: LOGIN
+  become: true
+  become_user: postgres
+  no_log: true
+  when: (mediawiki_is_primary.stdout | default('') | trim) == 't'
+
+# Следом заводим БД для MediaWiki.
+- name: "[MediaWiki] Создание базы данных MediaWiki"
+  community.postgresql.postgresql_db:
+    name: "{{ pg_wiki_db }}"
+    owner: "{{ pg_wiki_user }}"
+    encoding: UTF8
+    template: template0
+  become: true
+  become_user: postgres
+  when: (mediawiki_is_primary.stdout | default('') | trim) == 't'
+
+# Дополнительно проверяем есть ли дамп для восстановления.
+# Ну и чтобы в холостую не гонять, дополнительно проверяем, что это primary Patroni.
+- name: "[MediaWiki] Проверка наличия файла дампа на control node Ansible"
+  ansible.builtin.stat: # проверяем наличие файла дампа на control node
+    path: "{{ playbook_dir }}/files/mediawiki/{{ pg_wiki_dump_file }}" # путь к файлу дампа
+  delegate_to: localhost # выполняем задачу на control node Ansible
+  become: false # не включаем sudo эскалацию прав
+  register: mediawiki_dump_stat # записываем результат в переменную mediawiki_dump_stat
+  when: (mediawiki_is_primary.stdout | default('') | trim) == 't'
+
+# Чтобы проблемма не осталась безмолвной, добавим сообщение при отсутствии дампа.
+- name: "[MediaWiki] Сообщение при отсутствии дампа на control node Ansible"
+  ansible.builtin.debug:
+    msg: "Дамп MediaWiki не найден: {{ playbook_dir }}/files/mediawiki/{{ pg_wiki_dump_file }} — восстановление дампа не выполняется (ожидаемо до первого снятия дампа)."
+  when:
+    - (mediawiki_is_primary.stdout | default('') | trim) == 't'
+    - not mediawiki_dump_stat.stat.exists
+
+# Проверяем наличие схемы MediaWiki в базе MediaWiki.
+- name: "[MediaWiki] Проверка, есть ли уже схема в базе MediaWiki"
+  ansible.builtin.shell: >
+    psql -d {{ pg_wiki_db | quote }} -tAc
+    "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'mediawiki' AND table_name = 'page');"
+  become: true
+  become_user: postgres
+  register: mediawiki_page_table # записываем результат в переменную mediawiki_page_table
+  changed_when: false
+  when: (mediawiki_is_primary.stdout | default('') | trim) == 't'
+
+# ----------------------------------------------------------------------------------------------------------------------
+# НАПРОВЕРЯЛИСЬ И ЕСЛИ ВСЕ КАК НАДО, ТО НАКАТЫВАЕМ ДАМП
+# ----------------------------------------------------------------------------------------------------------------------
+- name: "[MediaWiki] Копирование и восстановление дампа на primary"
+  when:
+    - (mediawiki_is_primary.stdout | default('') | trim) == 't'
+    - mediawiki_dump_stat.stat.exists
+    - (mediawiki_page_table.stdout | trim) != 't'
+  block:
+    - name: "[MediaWiki] Копирование дампа на primary"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/files/mediawiki/{{ pg_wiki_dump_file }}"
+        dest: "{{ pg_wiki_dump_file_remote_path }}"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    # Восстанавливаем дамп в формате pg_dump -Fc (custom-формат).
+    - name: "[MediaWiki] Восстановление дампа (pg_restore)"
+      ansible.builtin.shell: >-
+        pg_restore --dbname="{{ pg_wiki_db }}"
+        "{{ pg_wiki_dump_file_remote_path }}"
+      become: true
+      become_user: postgres
+
+    - name: "[MediaWiki] Удаляем копию дампа на primary после восстановления"
+      ansible.builtin.file:
+        path: "{{ pg_wiki_dump_file_remote_path }}"
+        state: absent

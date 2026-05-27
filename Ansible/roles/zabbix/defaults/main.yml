@@ -1,0 +1,36 @@
+# Zabbix репозиторий для Ubuntu 22.04
+zabbix_release_deb_url: "https://repo.zabbix.com/zabbix/6.4/ubuntu/pool/main/z/zabbix-release/zabbix-release_6.4-1+ubuntu22.04_all.deb"
+
+# Список пакетов
+zabbix_server_packages:
+  - postgresql
+  - python3-psycopg2
+  - zabbix-server-pgsql
+  - zabbix-frontend-php
+  - zabbix-nginx-conf
+  - zabbix-sql-scripts
+  - zabbix-agent
+  - nginx
+  - php8.1-fpm
+  - php8.1-pgsql
+  - php8.1-gd
+  - php8.1-xml
+  - php8.1-bcmath
+  - php8.1-mbstring
+  - php8.1-ldap
+  - php8.1-curl
+
+# Подключение zabbix_server к PostgreSQL (переопределяйте в group_vars при удалённой БД)
+zabbix_db_host: localhost
+zabbix_db_port: 5432
+zabbix_db_name: zabbix
+zabbix_db_user: zabbix
+zabbix_db_password: "S12DiplomZabbix"
+
+# Схема PostgreSQL для веб-интерфейса (таблицы Zabbix в public).
+zabbix_db_schema: "public"
+
+# Имя инстанса в веб-интерфейсе ($ZBX_SERVER_NAME в zabbix.conf.php).
+zabbix_frontend_server_name: ""
+
+zabbix_php_timezone: "UTC"

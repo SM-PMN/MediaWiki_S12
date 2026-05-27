@@ -1,0 +1,5 @@
+etcd_packages:
+  - etcd-server
+  - etcd-client
+
+etcd_service_name: etcd

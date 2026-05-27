@@ -1,0 +1,6 @@
+# Резервное копирование MediaWiki: ФС + PostgreSQL, хранение на mgmt ({{ wiki_backup_base_dir }})
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+# Ежедневно в 03:15 UTC (настройте TZ при необходимости). Полный цикл — wiki-backup-tool.sh backup.
+15 3 * * * root /usr/local/sbin/wiki-backup-tool.sh backup >> /var/log/wiki-backup.log 2>&1

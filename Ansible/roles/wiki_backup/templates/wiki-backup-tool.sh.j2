@@ -1,0 +1,241 @@
+#!/bin/bash
+# MediaWiki: бэкап и восстановление. Работает только на ВМ mgmt (хранилище архивов + доступ к БД через HAProxy).
+# Шаблон Ansible: пути, хосты и срок хранения подставляются при развёртывании роли wiki_backup.
+#
+# Команды: backup — снять ФС с backend по SSH/rsync, дамп PostgreSQL (-Fc), удалить старые файлы;
+#          list — что лежит в каталогах бэкапов; restore — откат ФС и/или БД (разрушительно, см. --help).
+# Cron обычно: wiki-backup-tool.sh backup → журнал /var/log/wiki-backup.log.
+set -euo pipefail
+
+# Значения из inventory / group_vars на момент ansible-playbook
+readonly _WBT_DEFAULT_BACKEND_IP="{{ wiki_backup_fs_ssh_host }}"
+readonly _WBT_SSH_KEY="{{ wiki_backup_ssh_private_key }}"
+readonly _WBT_REMOTE_USER="ubuntu"
+readonly _WBT_MEDIAWIKI_PATH="{{ wiki_backup_mediawiki_path }}"
+readonly _WBT_FS_DIR="{{ wiki_backup_fs_dir }}"
+readonly _WBT_DB_DIR="{{ wiki_backup_db_dir }}"
+readonly _WBT_PG_HOST="{{ wiki_backup_pg_host }}"
+readonly _WBT_PG_PORT="{{ wiki_backup_pg_port | string }}"
+readonly _WBT_PG_USER="{{ wiki_backup_pg_user }}"
+readonly _WBT_PG_DB="{{ wiki_backup_pg_db }}"
+readonly _WBT_RETENTION_DAYS="{{ wiki_backup_retention_days }}"
+
+LOG_TAG="wiki-backup"
+# Сообщения backup в journald и в stdout (удобно при ручном запуске и при cron)
+log() { logger -t "${LOG_TAG}" "$*"; echo "$(date -Iseconds) $*"; }
+
+_wbt_usage() {
+  cat <<EOF
+Использование:
+  wiki-backup-tool.sh backup [--pg-db ИМЯ]
+      Полный бэкап (ФС + БД + очистка старше ${_WBT_RETENTION_DAYS} дн.).
+      Имя БД для дампа: по умолчанию ${_WBT_PG_DB}; --pg-db — вручную (файл: …/ИМЯ_YYYYMMDD_HHMM.dump).
+
+  wiki-backup-tool.sh list
+      Последние файлы в каталогах fs и db на этой ВМ.
+
+  wiki-backup-tool.sh restore [--fs ПУТЬ] [--db ПУТЬ] [--pg-db ИМЯ] [--backend-ip АДРЕС] [--no-nginx]
+      Нужен хотя бы один из --fs или --db. Пути — к файлам на этой ВМ, например:
+        --fs ${_WBT_FS_DIR}/mediawiki_fs_YYYYMMDD_HHMM.tar.gz
+        --db ${_WBT_DB_DIR}/${_WBT_PG_DB}_YYYYMMDD_HHMM.dump
+      Целевая БД для pg_restore: по умолчанию ${_WBT_PG_DB}; --pg-db — другое имя (нужен доступ в pg_hba).
+      База должна уже существовать (pg_restore её не создаёт). Иначе под пользователем postgres:
+        CREATE DATABASE ИМЯ OWNER ${_WBT_PG_USER} ENCODING 'UTF8' TEMPLATE template0;
+      Только --db: кластер PostgreSQL, файлы на backend не трогаются (--backend-ip не используется).
+      Только --fs: заливка в ${_WBT_MEDIAWIKI_PATH} на backend (по умолчанию ${_WBT_DEFAULT_BACKEND_IP}).
+      --no-nginx: не останавливать nginx на время заливки ФС (имеет смысл только вместе с --fs).
+
+Неинтерактивное подтверждение restore:
+  WIKI_BACKUP_RESTORE_CONFIRM=yes wiki-backup-tool.sh restore ...
+EOF
+}
+
+_wbt_backup_fs() {
+  local stamp="$1"
+  # Подоболочка: при любом выходе сработает EXIT и снимет временный каталог rsync.
+  (
+    set -euo pipefail
+    local rsync_opts=(-a --delete --numeric-ids)
+    mkdir -p "${_WBT_FS_DIR}"
+    local tmpdir
+    tmpdir="$(mktemp -d "${_WBT_FS_DIR}/.rsync.XXXXXX")"
+    trap 'rm -rf "${tmpdir}"' EXIT
+
+    # На стороне backend rsync под sudo — чтение файлов веб-корня с правами root
+    ssh -i "${_WBT_SSH_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+      "${_WBT_REMOTE_USER}@${_WBT_DEFAULT_BACKEND_IP}" "sudo rsync --version" >/dev/null
+
+    rsync "${rsync_opts[@]}" \
+      -e "ssh -i ${_WBT_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+      --rsync-path="sudo rsync" \
+      "${_WBT_REMOTE_USER}@${_WBT_DEFAULT_BACKEND_IP}:${_WBT_MEDIAWIKI_PATH}/" \
+      "${tmpdir}/"
+
+    tar -C "${tmpdir}" -czf "${_WBT_FS_DIR}/mediawiki_fs_${stamp}.tar.gz" .
+    chmod 0640 "${_WBT_FS_DIR}/mediawiki_fs_${stamp}.tar.gz"
+  )
+}
+
+_wbt_backup_db() {
+  # PGHOST/PGPORT — как у приложения (часто HAProxy на mgmt → текущий primary Patroni)
+  local stamp="$1"
+  local pg_db="${2:-$_WBT_PG_DB}"
+  mkdir -p "${_WBT_DB_DIR}"
+  local out="${_WBT_DB_DIR}/${pg_db}_${stamp}.dump"
+  export PGHOST="${_WBT_PG_HOST}" PGPORT="${_WBT_PG_PORT}" PGUSER="${_WBT_PG_USER}" PGDATABASE="${pg_db}"
+  export PGPASSFILE="/root/.wiki-backup.pgpass"
+  umask 077
+  pg_dump --no-password -Fc -f "${out}"
+  chmod 0640 "${out}"
+}
+
+_wbt_backup_prune() {
+  find "${_WBT_FS_DIR}" -maxdepth 1 -type f -name 'mediawiki_fs_*.tar.gz' -mtime "+${_WBT_RETENTION_DAYS}" -print -delete
+  find "${_WBT_DB_DIR}" -maxdepth 1 -type f -name '*.dump' -mtime "+${_WBT_RETENTION_DAYS}" -print -delete
+}
+
+_wbt_cmd_backup() {
+  local pg_db="${1:-$_WBT_PG_DB}"
+  local stamp
+  stamp="$(date +%Y%m%d_%H%M)"
+  log "start filesystem"
+  _wbt_backup_fs "${stamp}"
+  log "start database (${pg_db})"
+  _wbt_backup_db "${stamp}" "${pg_db}"
+  log "start prune (retention ${_WBT_RETENTION_DAYS} days)"
+  _wbt_backup_prune
+  log "done"
+}
+
+_wbt_cmd_list() {
+  echo "--- fs (${_WBT_FS_DIR}) ---"
+  ls -1t "${_WBT_FS_DIR}" 2>/dev/null | head -n 15 || true
+  echo
+  echo "--- db (${_WBT_DB_DIR}) ---"
+  ls -1t "${_WBT_DB_DIR}" 2>/dev/null | head -n 15 || true
+}
+
+_wbt_cmd_restore() {
+  # С --fs: останавливает nginx на backend на время заливки (если не --no-nginx).
+  # С --db: pg_restore в кластер (через HAProxy / pg приложения); целевая БД — --pg-db или по умолчанию.
+  local fs_path="" db_path="" pg_db_override="" backend_ip="$_WBT_DEFAULT_BACKEND_IP" stop_nginx=1
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --fs)    fs_path="${2:?}"; shift 2 ;;
+      --db)    db_path="${2:?}"; shift 2 ;;
+      --pg-db) pg_db_override="${2:?}"; shift 2 ;;
+      --backend-ip) backend_ip="${2:?}"; shift 2 ;;
+      --no-nginx) stop_nginx=0; shift ;;
+      -h|--help) _wbt_usage; exit 0 ;;
+      *) echo "Неизвестный аргумент: $1" >&2; _wbt_usage; exit 1 ;;
+    esac
+  done
+
+  local target_db="${pg_db_override:-$_WBT_PG_DB}"
+
+  if [[ -z "$fs_path" && -z "$db_path" ]]; then
+    echo "Нужен хотя бы один из --fs или --db." >&2
+    _wbt_usage
+    exit 1
+  fi
+
+  if [[ -n "$fs_path" && -n "$db_path" ]]; then
+    echo "ВНИМАНИЕ: будут перезаписаны ${_WBT_MEDIAWIKI_PATH} на backend ${_WBT_REMOTE_USER}@${backend_ip} и БД ${target_db}." >&2
+  elif [[ -n "$fs_path" ]]; then
+    echo "ВНИМАНИЕ: будет перезаписан ${_WBT_MEDIAWIKI_PATH} на backend ${_WBT_REMOTE_USER}@${backend_ip} (БД не трогаем)." >&2
+  else
+    echo "ВНИМАНИЕ: будет перезаписана БД ${target_db} (файлы на backend не трогаем)." >&2
+  fi
+  local confirm=""
+  if [[ "${WIKI_BACKUP_RESTORE_CONFIRM:-}" == "yes" ]]; then
+    confirm="yes"
+  elif [[ -t 0 ]]; then
+    read -r -p "Продолжить? yes/no: " confirm
+  else
+    echo "Задайте WIKI_BACKUP_RESTORE_CONFIRM=yes или запустите из терминала." >&2
+    exit 1
+  fi
+  if [[ "$confirm" != "yes" ]]; then
+    echo "Отменено." >&2
+    exit 1
+  fi
+
+  local ssh_base=(
+    ssh -i "${_WBT_SSH_KEY}"
+    -o BatchMode=yes
+    -o StrictHostKeyChecking=accept-new
+    "${_WBT_REMOTE_USER}@${backend_ip}"
+  )
+
+  if [[ -n "$fs_path" && "$stop_nginx" == 1 ]]; then
+    echo "Остановка nginx на ${backend_ip}…" >&2
+    "${ssh_base[@]}" "sudo systemctl stop nginx"
+  fi
+
+  if [[ -n "$fs_path" ]]; then
+    echo "Распаковка ФС и rsync на backend…" >&2
+    test -f "$fs_path"
+    local tmp
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "${tmp}"' EXIT
+    tar -xzf "$fs_path" -C "${tmp}"
+    # Запись в веб-корень на backend тоже через sudo rsync
+    rsync -a --delete --numeric-ids \
+      -e "ssh -i ${_WBT_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+      --rsync-path="sudo rsync" \
+      "${tmp}/" "${_WBT_REMOTE_USER}@${backend_ip}:${_WBT_MEDIAWIKI_PATH}/"
+    rm -rf "${tmp}"
+    trap - EXIT
+  fi
+
+  if [[ -n "$db_path" ]]; then
+    echo "Восстановление БД ${target_db} через ${_WBT_PG_HOST}:${_WBT_PG_PORT}…" >&2
+    test -f "$db_path"
+    export PGPASSFILE=/root/.wiki-backup.pgpass
+    export PGHOST="${_WBT_PG_HOST}" PGPORT="${_WBT_PG_PORT}" PGUSER="${_WBT_PG_USER}"
+    # pg_restore требует существующую БД; wikiuser без CREATEDB не может создать её сам.
+    local db_exists
+    db_exists="$(PGDATABASE=postgres psql --no-password -tAc "SELECT 1 FROM pg_database WHERE datname='${target_db}'" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$db_exists" != "1" ]]; then
+      echo "Ошибка: база «${target_db}» не существует. Создайте её под суперпользователем postgres, например:" >&2
+      echo "  psql -h ${_WBT_PG_HOST} -p ${_WBT_PG_PORT} -U postgres -d postgres -c \"CREATE DATABASE ${target_db} OWNER ${_WBT_PG_USER} ENCODING 'UTF8' TEMPLATE template0;\"" >&2
+      exit 1
+    fi
+    export PGDATABASE="${target_db}"
+    pg_restore --no-password --clean --if-exists --no-owner --role="${_WBT_PG_USER}" -d "${target_db}" "$db_path"
+  fi
+
+  if [[ -n "$fs_path" && "$stop_nginx" == 1 ]]; then
+    echo "Запуск nginx на ${backend_ip}…" >&2
+    "${ssh_base[@]}" "sudo systemctl start nginx"
+  fi
+
+  echo "Готово." >&2
+}
+
+# Разбор argv: имя скрипта на mgmt фиксированное, подкоманда — первый аргумент
+case "${1:-}" in
+  backup)
+    shift
+    _wbt_backup_pg_db="$_WBT_PG_DB"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --pg-db) _wbt_backup_pg_db="${2:?}"; shift 2 ;;
+        -h|--help) _wbt_usage; exit 0 ;;
+        *)
+          echo "Неизвестный аргумент backup: $1" >&2
+          _wbt_usage
+          exit 1
+          ;;
+      esac
+    done
+    _wbt_cmd_backup "${_wbt_backup_pg_db}"
+    unset _wbt_backup_pg_db
+    ;;
+  list)    _wbt_cmd_list ;;
+  restore) shift; _wbt_cmd_restore "$@" ;;
+  -h|--help) _wbt_usage; exit 0 ;;
+  "") _wbt_usage; exit 1 ;;
+  *) echo "Неизвестная команда: $1" >&2; _wbt_usage; exit 1 ;;
+esac

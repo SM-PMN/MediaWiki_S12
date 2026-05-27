@@ -1,0 +1,5 @@
+# Обработчик перезапуска HAProxy после изменения конфигурации
+- name: Restart haproxy
+  ansible.builtin.service:
+    name: haproxy
+    state: restarted

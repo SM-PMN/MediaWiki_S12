@@ -1,0 +1,142 @@
+#----------------------------------------------------------------------------------------------------------------------
+# Установка PostgreSQL и Patroni
+#----------------------------------------------------------------------------------------------------------------------
+- name: "[Patroni] Установка PostgreSQL и Patroni"
+  ansible.builtin.apt:
+    name: "{{ postgresql_patroni_packages }}"
+    update_cache: true
+    state: present
+
+# Отключаем прямой автозапуск для избежания конфликта с Patroni, когда оба сервиса пытаются запустить PostgreSQL.
+# Сервисом должен управлять Patroni.
+- name: "[Patroni] Отключение прямого автозапуска системного PostgreSQL"
+  ansible.builtin.systemd:
+    name: "{{ pg_cluster_service_name }}"
+    state: stopped
+    enabled: false
+  failed_when: false
+
+#----------------------------------------------------------------------------------------------------------------------
+# НАСТРОЙКА PATRONI
+#----------------------------------------------------------------------------------------------------------------------
+# Не полагаемся на случай и для соблюдения идемпотентности сами создаем каталог для конфигурации Patroni.
+- name: "[Patroni] Создание каталога /etc/patroni"
+  ansible.builtin.file:
+    path: /etc/patroni
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Снова соблюдаем идемпотентность и проверяем, был ли уже инициализирован Patroni.
+- name: "[Patroni] Проверка маркера инициализации Patroni"
+  ansible.builtin.stat:
+    path: /etc/patroni/.initialized
+  register: patroni_initialized_marker
+
+# Если Patroni еще не был инициализирован, то останавливаем его перед первичной очисткой каталога данных.
+- name: "[Patroni] Остановка Patroni перед первичной очисткой каталога данных"
+  ansible.builtin.systemd:
+    name: "{{ patroni_service_name }}"
+    state: stopped
+  failed_when: false
+  when: not patroni_initialized_marker.stat.exists
+
+# Аналогично для системного PostgreSQL.
+- name: "[Patroni] Остановка системного PostgreSQL перед первичной очисткой каталога данных"
+  ansible.builtin.systemd:
+    name: postgresql
+    state: stopped
+  failed_when: false
+  when: not patroni_initialized_marker.stat.exists
+
+# Очищаем каталог данных PostgreSQL для первого bootstrap Patroni.
+- name: "[Patroni] Очистка каталога данных PostgreSQL для первого bootstrap Patroni"
+  ansible.builtin.file:
+    path: "{{ pg_data_dir }}"
+    state: absent
+  when: not patroni_initialized_marker.stat.exists
+
+- name: "[Patroni] Создание чистого каталога данных PostgreSQL"
+  ansible.builtin.file:
+    path: "{{ pg_data_dir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+  when: not patroni_initialized_marker.stat.exists
+
+- name: "[Patroni] Генерация patroni config"
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: "{{ patroni_config_file }}"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Restart patroni
+  no_log: true
+
+# Перед первым bootstrap удаляем из etcd старое дерево ключей Patroni (залипший initialize, члены прошлого кластера), иначе новый data dir не согласуется с DCS и узлы «ждут лидера».
+# Выполняется один раз на первом хосте группы postgre и только без маркера-костыля .initialized; повторные прогоны кластер в etcd не трогают.
+- name: "[Patroni] Сброс ключей Patroni в DCS перед первым bootstrap"
+  ansible.builtin.uri:
+    url: "http://{{ hostvars[groups['infra'][0]].private_ip }}:{{ etcd_client_port }}/v2/keys/{{ patroni_namespace | trim('/') }}/{{ patroni_scope }}?recursive=true"
+    method: DELETE
+    status_code: [200, 404]
+  when:
+    - not patroni_initialized_marker.stat.exists
+    - inventory_hostname == groups['postgre'][0]
+
+# Дополняем pg_hba стабильными правилами для Patroni (TCP с IP узла), репликации и доступа MediaWiki из внутренней подсети.
+# Один лишь bootstrap.pg_hba в шаблоне Patroni не гарантирует нужный набор строк после смены ролей/обновлений, без этого возможны сбои pg_basebackup и промоута при failover.
+- name: "[Patroni] Правила доступа pg_hba для Patroni и приложений"
+  ansible.builtin.blockinfile:
+    path: "{{ pg_config_dir }}/pg_hba.conf"
+    marker: "# {mark} ANSIBLE PATRONI ACCESS"
+    block: "{{ patroni_pg_hba_rules | join('\n') }}"
+  notify: Restart patroni
+
+- name: "[Patroni] Включение Patroni в автозапуск и запуск сервиса"
+  ansible.builtin.systemd:
+    name: "{{ patroni_service_name }}"
+    state: started
+    enabled: true
+
+# Patroni создаёт роль replication (postgresql.authentication.replication) в post_bootstrap,
+# но до этого момента уже бывают попытки replication-подключения к себе — без роли replicator
+# получаем «password authentication failed» / реплика не поднимается. Явно ждём готового primary
+# по TCP и создаём/обновляем роль на первом узле группы postgre (serial: 1 — это bootstrap-лидер).
+- name: "[Patroni] Ожидание primary и роль репликации (первый узел группы postgre)"
+  when: inventory_hostname == groups['postgre'][0]
+  block:
+    - name: "[Patroni] Ожидание завершения bootstrap (не в recovery, ответ по TCP)"
+      ansible.builtin.shell: >
+        psql -h {{ hostvars[inventory_hostname].private_ip }}
+        -p {{ patroni_postgresql_port }}
+        -U {{ pg_superuser_name }} -d postgres -tAc "select pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ pg_superuser_password }}"
+      register: patroni_in_recovery
+      changed_when: false
+      until: patroni_in_recovery.rc == 0 and (patroni_in_recovery.stdout | default('') | trim) == 'f'
+      retries: 40
+      delay: 5
+      no_log: true
+
+    - name: "[Patroni] Пользователь репликации для streaming (Patroni / pg_basebackup)"
+      community.postgresql.postgresql_user:
+        name: "{{ pg_replication_user }}"
+        password: "{{ pg_replication_password }}"
+        role_attr_flags: "LOGIN,REPLICATION"
+      become: true
+      become_user: postgres
+      no_log: true
+
+# Костыль для Ansible о завершенной инициализации Patroni.
+- name: "[Patroni] Маркер завершенной инициализации Patroni"
+  ansible.builtin.file:
+    path: /etc/patroni/.initialized
+    state: touch
+    owner: root
+    group: root
+    mode: "0644"

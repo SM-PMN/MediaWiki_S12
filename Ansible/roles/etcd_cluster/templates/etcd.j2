@@ -1,0 +1,29 @@
+# =============================================================================
+# Этот файл сгенерирован Ansible из шаблона (роль etcd_cluster → /etc/default/etcd).
+#
+# Значения берутся из переменных Ansible:
+#   inventory_hostname, hostvars, groups — встроенные переменные Ansible
+#   private_ip — host_vars в inventory (см. Ansible/inventory/hosts.yml);
+#   etcd_data_dir, etcd_cluster_name, etcd_client_port, etcd_peer_port —
+#     общие переменные кластера из group_vars.
+# =============================================================================
+
+# Уникальное имя члена кластера из inventory
+ETCD_NAME="{{ inventory_hostname }}"
+# Каталог данных на диске (group_vars: etcd_data_dir)
+ETCD_DATA_DIR="{{ etcd_data_dir }}"
+
+# Слушать и анонсировать peer-трафик на внутреннем IP
+ETCD_LISTEN_PEER_URLS="http://{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ etcd_peer_port }}"
+ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ etcd_peer_port }}"
+
+# Клиентский API: на внутреннем IP и на localhost (group_vars: etcd_client_port)
+ETCD_LISTEN_CLIENT_URLS="http://{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
+ETCD_ADVERTISE_CLIENT_URLS="http://{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}:{{ etcd_client_port }}"
+
+# Токен bootstrap-кластера (group_vars: etcd_cluster_name)
+ETCD_INITIAL_CLUSTER_TOKEN="{{ etcd_cluster_name }}"
+# Список "имя=peer_url" для всех хостов из групп postgre и infra (etcd_peer_port)
+ETCD_INITIAL_CLUSTER="{% for host in groups['postgre'] + groups['infra'] %}{{ host }}=http://{{ hostvars[host].private_ip | default(host) }}:{{ etcd_peer_port }}{% if not loop.last %},{% endif %}{% endfor %}"
+# «new» при первичном развёртывании; при восстановлении из бэкапа меняют вручную
+ETCD_INITIAL_CLUSTER_STATE="new"

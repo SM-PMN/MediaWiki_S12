@@ -1,0 +1,24 @@
+# Роль для настройки ВМ
+- name: Установка стандартных пакетов
+  ansible.builtin.apt:
+    name: "{{ common_packages }}" # список пакетов из defaults/main.yml
+    update_cache: true # обновляем список пакетов перед установкой
+    state: present # состояние ресурса "установлен"
+
+# Доступ к БД через HAProxy.
+# При проверке выяснилось, что Cloud-init перезаписывает /etc/hosts после перезагрузки ВМ.
+# Поэтому добавляем запись db-cluster не в /etc/hosts, а в шаблон, из которого cloud-init генерирует /etc/hosts.
+- name: Добавление имени db-cluster в hosts
+  ansible.builtin.lineinfile:
+    path: /etc/cloud/templates/hosts.debian.tmpl
+    regexp: '.*\s{{ pg_application_host_alias }}$'
+    line: "{{ hostvars['mgmt'].private_ip }} {{ pg_application_host_alias }}"
+    state: present
+  # Задача выполнится, если в инвентаре есть ВМ mgmt
+  when: "'mgmt' in hostvars"
+
+# Применяем изменения сразу: просим cloud-init пересобрать /etc/hosts из шаблона.
+- name: Применение шаблона cloud-init для /etc/hosts (update_etc_hosts)
+  ansible.builtin.command: cloud-init single --name update_etc_hosts --frequency always
+  changed_when: true
+  when: "'mgmt' in hostvars"

@@ -1,0 +1,25 @@
+# Устанавливаем HAProxy
+- name: Установка HAProxy
+  ansible.builtin.apt:
+    name: "{{ haproxy_pg_packages }}" # устанавливаем HAProxy для проксирования PostgreSQL
+    update_cache: true
+    state: present
+    # unattended-upgrades часто держит lock сразу после загрузки ВМ — ждём, иначе apt падает
+    lock_timeout: 60
+
+# Создаем конфигурацию HAProxy как единую точку входа к PostgreSQL
+- name: Копирование конфигурации HAProxy для PostgreSQL
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart haproxy
+
+# Включаем HAProxy в автозапуск и запускаем сервис
+- name: Включение HAProxy в автозапуск и запуск сервиса
+  ansible.builtin.service:
+    name: haproxy
+    state: started
+    enabled: true

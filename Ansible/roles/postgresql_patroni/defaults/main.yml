@@ -1,0 +1,7 @@
+postgresql_patroni_packages:
+  - postgresql       # PostgreSQL
+  - patroni          # Оркестратор кластера Patroni, координация через etcd
+  - python3-psycopg2 # Для доступа Patroni к PostgreSQL из Python
+
+patroni_service_name: patroni # имя сервиса Patroni в systemd
+patroni_config_file: /etc/patroni/config.yml # путь к конфигурационному файлу Patroni

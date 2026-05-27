@@ -1,0 +1,8 @@
+# Параметры HAProxy для единой точки входа к PostgreSQL
+haproxy_pg_packages:
+  - haproxy # TCP-прокси для подключения приложения к current primary PostgreSQL
+
+haproxy_pg_bind_ip: "{{ hostvars[inventory_hostname].private_ip | default(ansible_default_ipv4.address) }}" # HAProxy слушает private IP management-узла
+haproxy_pg_bind_port: "{{ pg_application_port }}" # см. group_vars/all/postgresql_cluster.yml
+haproxy_pg_backend_port: "{{ patroni_postgresql_port }}" # порт PostgreSQL на backend-узлах кластера
+haproxy_pg_check_port: "{{ patroni_restapi_port }}" # Patroni REST API для определения current leader

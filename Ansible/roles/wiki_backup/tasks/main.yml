@@ -1,0 +1,105 @@
+---
+# Развёртывание бэкапов на mgmt (infra): каталоги, скрипты, cron, SSH-ключ для rsync
+- name: Проверка наличия backend в инвентори
+  ansible.builtin.assert:
+    that:
+      - groups['backend'] | default([]) | length > 0
+    fail_msg: "Для бэкапа MediaWiki нужна группа inventory «backend» с private_ip."
+
+- name: Адрес первого backend (ФС MediaWiki)
+  ansible.builtin.set_fact:
+    wiki_backup_fs_ssh_host: "{{ hostvars[groups['backend'][0]]['private_ip'] }}"
+
+- name: Пакеты для бэкапа
+  ansible.builtin.apt:
+    name:
+      - rsync
+      - "postgresql-client-{{ pg_version }}"
+    state: present
+    update_cache: false
+
+- name: Каталог /root/.ssh для ключа backup
+  ansible.builtin.file:
+    path: /root/.ssh
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Каталоги хранения бэкапов на mgmt
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  loop:
+    - "{{ wiki_backup_base_dir }}"
+    - "{{ wiki_backup_fs_dir }}"
+    - "{{ wiki_backup_db_dir }}"
+
+- name: SSH-ключ для rsync с backend (без пароля)
+  ansible.builtin.command:
+    cmd: ssh-keygen -t ed25519 -N "" -f "{{ wiki_backup_ssh_private_key }}" -q
+    creates: "{{ wiki_backup_ssh_private_key }}"
+
+- name: Права на приватный ключ
+  ansible.builtin.file:
+    path: "{{ wiki_backup_ssh_private_key }}"
+    mode: "0600"
+    owner: root
+    group: root
+
+- name: Публичный ключ для плея backend
+  ansible.builtin.slurp:
+    src: "{{ wiki_backup_ssh_private_key }}.pub"
+  register: wiki_backup_pub_slurp
+
+- name: Факт с pubkey (доступен в hostvars для backend)
+  ansible.builtin.set_fact:
+    wiki_backup_ssh_pubkey: "{{ wiki_backup_pub_slurp.content | b64decode | trim }}"
+
+- name: Файл .pgpass для pg_dump
+  ansible.builtin.template:
+    src: wiki-backup.pgpass.j2
+    dest: /root/.wiki-backup.pgpass
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Устаревшие раздельные скрипты (логика в wiki-backup-tool.sh)
+  ansible.builtin.file:
+    path: "/usr/local/sbin/{{ item }}"
+    state: absent
+  loop:
+    - wiki-backup-fs.sh
+    - wiki-backup-db.sh
+    - wiki-backup-prune.sh
+    - wiki-backup-run.sh
+
+- name: Скрипт бэкапа и восстановления
+  ansible.builtin.template:
+    src: wiki-backup-tool.sh.j2
+    dest: /usr/local/sbin/wiki-backup-tool.sh
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Расписание cron
+  ansible.builtin.template:
+    src: wiki-backup.cron.j2
+    dest: /etc/cron.d/wiki-backup
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Журнал бэкапов (для перенаправления cron)
+  ansible.builtin.file:
+    path: /var/log/wiki-backup.log
+    state: touch
+    owner: root
+    group: root
+    mode: "0640"
+    modification_time: preserve
+    access_time: preserve

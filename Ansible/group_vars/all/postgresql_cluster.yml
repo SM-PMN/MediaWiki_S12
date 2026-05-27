@@ -1,0 +1,53 @@
+# Общие параметры PostgreSQL для всех узлов
+pg_version: "14" # версия PostgreSQL в Ubuntu 22.04 по умолчанию
+pg_config_dir: "/etc/postgresql/{{ pg_version }}/main" # каталог конфигурации PostgreSQL
+pg_data_dir: "/var/lib/postgresql/{{ pg_version }}/main" # каталог данных PostgreSQL
+pg_cluster_service_name: "postgresql@{{ pg_version }}-main" # systemd unit конкретного кластера PostgreSQL
+pg_access_cidr: "192.168.10.0/24" # внутренняя подсеть для backend и кластера БД
+
+# Patroni API (используется HAProxy для определения лидера)
+patroni_restapi_port: 8008 # порт REST API Patroni, используется HAProxy для определения лидера
+
+# Параметры ETCD-кластера (DCS для Patroni)
+etcd_cluster_name: "pg-etcd-cluster" # токен/имя при bootstrap кластера etcd (идентификатор в ETCD_INITIAL_CLUSTER_TOKEN)
+etcd_client_port: 2379 # порт клиентского API etcd; сюда ходят Patroni и Ansible (HTTP-клиент etcd)
+etcd_peer_port: 2380 # порт raft/replication между членами etcd (межузловой трафик кластера)
+etcd_data_dir: /var/lib/etcd # каталог данных etcd на диске (WAL, снапшоты)
+
+# Параметры Patroni-кластера
+patroni_scope: "mediawiki-pg-cluster" # имя кластера в DCS (префикс ключей Patroni в etcd)
+patroni_namespace: "/service/" # корневой путь пространства имён Patroni в etcd
+patroni_loop_wait: 5 # период главного цикла опроса узлов Patroni (в сек.)
+patroni_ttl: 20 # время жизни lease лидера в DCS (в сек.), после которого он считается упавшим
+patroni_retry_timeout: 10 # сколько Patroni ждёт/повторяет при недоступности DCS, (в сек.)
+patroni_maximum_lag_on_failover: 1048576 # порог отставания реплики (в байтах), выше — не промотировать
+patroni_postgresql_port: 5432 # порт инстанса PostgreSQL под Patroni (совпадает с бэкендом HAProxy)
+
+# Единый список правил pg_hba для bootstrap Patroni и повторных прогонов роли.
+# В PostgreSQL 14 по умолчанию password_encryption = scram-sha-256; метод md5 в pg_hba
+# с такими паролями в pg_authid не совместим → «password authentication failed» (в т.ч. для репликации).
+patroni_pg_hba_rules:
+  - "local   all             all                                  peer"
+  - "host    all             all             127.0.0.1/32         scram-sha-256"
+  - "host    all             all             ::1/128              scram-sha-256"
+  - "host    all             all             {{ pg_access_cidr }}  scram-sha-256"
+  - "host    all             all             0.0.0.0/0            scram-sha-256"
+  - "host    replication     {{ pg_replication_user }}            {{ pg_access_cidr }}      scram-sha-256"
+  - "host    {{ pg_wiki_db }} {{ pg_wiki_user }}                  {{ pg_access_cidr }}      scram-sha-256"
+
+# Служебные пользователи PostgreSQL для Patroni
+pg_superuser_name: postgres
+pg_superuser_password: "S12DiplomPg"
+pg_replication_user: replicator
+pg_replication_password: "S12DiplomRepl"
+
+# Параметры прикладной базы MediaWiki
+pg_wiki_user: wikiuser # имя пользователя базы данных MediaWiki
+pg_wiki_password: "S12DiplomWiki" # пароль пользователя базы данных MediaWiki
+pg_wiki_db: my_wiki # имя базы данных MediaWiki
+pg_application_host_alias: "db-cluster" # стабильное имя для подключения приложения к HAProxy перед кластером PostgreSQL
+pg_application_port: 6432 # порт HAProxy на mgmt для доступа к текущему лидеру Patroni
+
+# Параметры дампа MediaWiki
+pg_wiki_dump_file: my_wiki.dump
+pg_wiki_dump_file_remote_path: /var/lib/postgresql/wiki_mediawiki_restore.archive
